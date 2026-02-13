@@ -1,0 +1,309 @@
+package ru.arklual.cli.service
+
+import ru.arklual.BusinessLogicException
+import ru.arklual.ExceptionCode
+import ru.arklual.cluster.ClusterNode
+import ru.arklual.cluster.ReplicationMode
+
+data class ClusterBenchmarkConfigSnapshot(
+    val replicationMode: ReplicationMode,
+    val replicationFactor: Int,
+    val semiSyncAcks: Int,
+)
+
+object ClusterCommandPrintService {
+    private val stateLock = Any()
+    private val nodes = linkedMapOf<String, ClusterNode>()
+
+    @Volatile
+    private var leaderNodeId: String? = null
+
+    @Volatile
+    private var replicationMode: ReplicationMode = ReplicationMode.ASYNC
+
+    @Volatile
+    private var replicationFactor: Int = 1
+
+    @Volatile
+    private var semiSyncAcks: Int = 1
+
+    @Volatile
+    private var minReplicationDelayMs: Int = 0
+
+    @Volatile
+    private var maxReplicationDelayMs: Int = 0
+
+    fun addNode(nodeId: String, host: String, port: Int) {
+        requireNodeIdentity(nodeId, host, port)
+        val snapshot = synchronized(stateLock) {
+            if (nodes.containsKey(nodeId)) {
+                throw BusinessLogicException.of(ExceptionCode.CONFIG_ERROR, "node `$nodeId` already exists")
+            }
+
+            nodes[nodeId] = ClusterNode(nodeId = nodeId, host = host, port = port)
+            if (leaderNodeId == null) {
+                leaderNodeId = nodeId
+            }
+            if (replicationFactor > nodes.size) {
+                replicationFactor = nodes.size
+            }
+            normalizeSemiSyncUnsafe()
+            snapshotUnsafe()
+        }
+
+        println("addNode: nodeId=$nodeId host=$host port=$port")
+        broadcastClusterUpdate(snapshot)
+    }
+
+    fun removeNode(nodeId: String) {
+        val snapshot = synchronized(stateLock) {
+            val removed = nodes.remove(nodeId)
+                ?: throw BusinessLogicException.of(ExceptionCode.UNKNOWN_NODE, nodeId)
+            if (leaderNodeId == removed.nodeId) {
+                leaderNodeId = nodes.keys.firstOrNull()
+            }
+            if (nodes.isEmpty()) {
+                replicationFactor = 1
+                semiSyncAcks = 1
+                replicationMode = ReplicationMode.ASYNC
+            } else if (replicationFactor > nodes.size) {
+                replicationFactor = nodes.size
+            }
+            normalizeSemiSyncUnsafe()
+            snapshotUnsafe()
+        }
+
+        println("removeNode: nodeId=$nodeId")
+        broadcastClusterUpdate(snapshot)
+    }
+
+    fun listNodes() {
+        synchronized(stateLock) {
+            println(
+                "cluster: leader=${leaderNodeId ?: "-"} mode=${replicationMode.wireValue} " +
+                    "rf=$replicationFactor k=$semiSyncAcks delayMs=$minReplicationDelayMs..$maxReplicationDelayMs",
+            )
+            if (nodes.isEmpty()) {
+                println("nodes: <empty>")
+                return
+            }
+            nodes.values.sortedBy { it.nodeId }.forEach { node ->
+                println("node: id=${node.nodeId} address=${node.host}:${node.port}")
+            }
+        }
+    }
+
+    fun setLeader(nodeId: String) {
+        val snapshot = synchronized(stateLock) {
+            if (!nodes.containsKey(nodeId)) {
+                throw BusinessLogicException.of(ExceptionCode.UNKNOWN_NODE, nodeId)
+            }
+            leaderNodeId = nodeId
+            snapshotUnsafe()
+        }
+
+        println("setLeader: nodeId=$nodeId")
+        broadcastClusterUpdate(snapshot)
+    }
+
+    fun setReplication(mode: String) {
+        val parsedMode = ReplicationMode.fromWireValue(mode)
+            ?: throw BusinessLogicException.of(ExceptionCode.CONFIG_ERROR, "unknown mode `$mode`")
+
+        val snapshot = synchronized(stateLock) {
+            replicationMode = parsedMode
+            validateStateUnsafe()
+            snapshotUnsafe()
+        }
+
+        println("setReplication: mode=${parsedMode.wireValue}")
+        broadcastClusterUpdate(snapshot)
+    }
+
+    fun setRF(replicationFactor: Int) {
+        val snapshot = synchronized(stateLock) {
+            if (nodes.isEmpty()) {
+                throw BusinessLogicException.of(ExceptionCode.CONFIG_ERROR, "cannot set RF for empty cluster")
+            }
+            if (replicationFactor < 1 || replicationFactor > nodes.size) {
+                throw BusinessLogicException.of(
+                    ExceptionCode.CONFIG_ERROR,
+                    "RF must be in range 1..${nodes.size}",
+                )
+            }
+            this.replicationFactor = replicationFactor
+            validateStateUnsafe()
+            snapshotUnsafe()
+        }
+
+        println("setRF: replicationFactor=$replicationFactor")
+        broadcastClusterUpdate(snapshot)
+    }
+
+    fun setSemiSyncAcks(semiSyncAcks: Int) {
+        val snapshot = synchronized(stateLock) {
+            if (replicationMode != ReplicationMode.SEMI_SYNC) {
+                throw BusinessLogicException.of(
+                    ExceptionCode.CONFIG_ERROR,
+                    "setSemiSyncAcks is allowed only in semi-sync mode",
+                )
+            }
+            if (semiSyncAcks < 1 || semiSyncAcks > replicationFactor - 1) {
+                throw BusinessLogicException.of(
+                    ExceptionCode.CONFIG_ERROR,
+                    "K must be in range 1..${replicationFactor - 1}",
+                )
+            }
+            this.semiSyncAcks = semiSyncAcks
+            validateStateUnsafe()
+            snapshotUnsafe()
+        }
+
+        println("setSemiSyncAcks: K=$semiSyncAcks")
+        broadcastClusterUpdate(snapshot)
+    }
+
+    fun setReplicationDelayMs(minDelayMs: Int, maxDelayMs: Int) {
+        val snapshot = synchronized(stateLock) {
+            if (minDelayMs < 0 || maxDelayMs < 0 || minDelayMs > maxDelayMs) {
+                throw BusinessLogicException.of(
+                    ExceptionCode.CONFIG_ERROR,
+                    "delay must satisfy 0 <= min <= max",
+                )
+            }
+            minReplicationDelayMs = minDelayMs
+            maxReplicationDelayMs = maxDelayMs
+            snapshotUnsafe()
+        }
+
+        println("setReplicationDelayMs: min=$minDelayMs max=$maxDelayMs")
+        broadcastClusterUpdate(snapshot)
+    }
+
+    fun resolveTarget(raw: String?): NodeTarget {
+        return synchronized(stateLock) {
+            if (raw.isNullOrBlank()) {
+                val leaderNode = leaderNodeId?.let { nodes[it] }
+                if (leaderNode != null) {
+                    return@synchronized NodeTarget(host = leaderNode.host, port = leaderNode.port)
+                }
+                return@synchronized NodeTarget.default()
+            }
+
+            if (raw.contains(':')) {
+                return@synchronized parseHostPortTarget(raw)
+            }
+
+            val node = nodes[raw] ?: throw BusinessLogicException.of(ExceptionCode.UNKNOWN_NODE, raw)
+            NodeTarget(host = node.host, port = node.port)
+        }
+    }
+
+    fun benchmarkConfigSnapshot(): ClusterBenchmarkConfigSnapshot {
+        return synchronized(stateLock) {
+            ClusterBenchmarkConfigSnapshot(
+                replicationMode = replicationMode,
+                replicationFactor = replicationFactor,
+                semiSyncAcks = semiSyncAcks,
+            )
+        }
+    }
+
+    private fun requireNodeIdentity(nodeId: String, host: String, port: Int) {
+        if (nodeId.isBlank()) {
+            throw BusinessLogicException.of(ExceptionCode.CONFIG_ERROR, "nodeId must not be blank")
+        }
+        if (host.isBlank()) {
+            throw BusinessLogicException.of(ExceptionCode.CONFIG_ERROR, "host must not be blank")
+        }
+        if (port <= 0) {
+            throw BusinessLogicException.of(ExceptionCode.CONFIG_ERROR, "port must be positive")
+        }
+    }
+
+    private fun parseHostPortTarget(raw: String): NodeTarget {
+        val host = raw.substringBefore(':', missingDelimiterValue = "")
+        val portRaw = raw.substringAfter(':', missingDelimiterValue = "")
+        if (host.isBlank() || portRaw.isBlank()) {
+            throw BusinessLogicException.of(ExceptionCode.INVALID_TARGET_FORMAT, raw)
+        }
+        val port = portRaw.toIntOrNull()
+            ?: throw BusinessLogicException.of(ExceptionCode.INVALID_TARGET_FORMAT, raw)
+        return NodeTarget(host = host, port = port)
+    }
+
+    private fun normalizeSemiSyncUnsafe() {
+        if (replicationMode != ReplicationMode.SEMI_SYNC) {
+            return
+        }
+        val maxAcks = replicationFactor - 1
+        if (maxAcks <= 0) {
+            replicationMode = ReplicationMode.ASYNC
+            semiSyncAcks = 1
+            return
+        }
+        if (semiSyncAcks < 1) {
+            semiSyncAcks = 1
+        }
+        if (semiSyncAcks > maxAcks) {
+            semiSyncAcks = maxAcks
+        }
+    }
+
+    private fun validateStateUnsafe() {
+        if (nodes.isEmpty()) {
+            return
+        }
+        if (replicationFactor > nodes.size) {
+            throw BusinessLogicException.of(
+                ExceptionCode.CONFIG_ERROR,
+                "RF must be <= cluster size (${nodes.size})",
+            )
+        }
+        if (replicationMode == ReplicationMode.SEMI_SYNC) {
+            if (replicationFactor <= 1) {
+                throw BusinessLogicException.of(ExceptionCode.CONFIG_ERROR, "semi-sync requires RF >= 2")
+            }
+            if (semiSyncAcks < 1 || semiSyncAcks > replicationFactor - 1) {
+                throw BusinessLogicException.of(ExceptionCode.CONFIG_ERROR, "semi-sync requires 1 <= K <= RF-1")
+            }
+        }
+    }
+
+    private fun snapshotUnsafe(): ClusterUpdatePayload {
+        return ClusterUpdatePayload(
+            nodes = nodes.values.sortedBy { it.nodeId },
+            leaderNodeId = leaderNodeId,
+            replicationMode = replicationMode,
+            replicationFactor = replicationFactor,
+            semiSyncAcks = semiSyncAcks,
+            minReplicationDelayMs = minReplicationDelayMs,
+            maxReplicationDelayMs = maxReplicationDelayMs,
+        )
+    }
+
+    private fun broadcastClusterUpdate(payload: ClusterUpdatePayload) {
+        if (payload.nodes.isEmpty()) {
+            return
+        }
+
+        val errors = mutableListOf<String>()
+        payload.nodes.forEach { node ->
+            val target = NodeTarget(host = node.host, port = node.port)
+            try {
+                val response = NodeClientCommandService.pushClusterUpdate(target, payload)
+                if (response.status != "OK") {
+                    errors += "${node.nodeId}: ${response.errorCode} ${response.message}"
+                }
+            } catch (e: BusinessLogicException) {
+                errors += "${node.nodeId}: ${e.message}"
+            }
+        }
+
+        if (errors.isEmpty()) {
+            println("cluster update sent to ${payload.nodes.size} nodes")
+        } else {
+            println("cluster update partial failure: ${errors.joinToString("; ")}")
+        }
+    }
+}

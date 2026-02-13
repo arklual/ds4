@@ -1,0 +1,138 @@
+package ru.arklual.cli.service
+
+import ru.arklual.BusinessLogicException
+import ru.arklual.ExceptionCode
+import ru.arklual.cluster.ClusterNode
+import ru.arklual.cluster.ReplicationMode
+import ru.arklual.network.TcpLineClient
+import ru.arklual.protocol.WireFormat
+import java.util.UUID
+
+data class ClusterUpdatePayload(
+    val nodes: List<ClusterNode>,
+    val leaderNodeId: String?,
+    val replicationMode: ReplicationMode,
+    val replicationFactor: Int,
+    val semiSyncAcks: Int,
+    val minReplicationDelayMs: Int,
+    val maxReplicationDelayMs: Int,
+)
+
+data class DecodedNodeResponse(
+    val requestId: String,
+    val status: String,
+    val errorCode: String,
+    val message: String,
+)
+
+object NodeClientCommandService {
+    private const val CONNECT_TIMEOUT_MS = 1000
+    private const val READ_TIMEOUT_MS = 2000
+
+    fun put(target: NodeTarget, key: String, value: String, clientId: String) {
+        val requestId = UUID.randomUUID().toString()
+        val request = WireFormat.encode(
+            linkedMapOf(
+                "type" to "CLIENT_PUT",
+                "requestId" to requestId,
+                "clientId" to clientId,
+                "key" to key,
+                "value" to value,
+            ),
+        )
+        val response = sendAndDecodeResponse(target, request)
+        printResponse(response)
+    }
+
+    fun get(target: NodeTarget, key: String, clientId: String) {
+        val requestId = UUID.randomUUID().toString()
+        val request = WireFormat.encode(
+            linkedMapOf(
+                "type" to "CLIENT_GET",
+                "requestId" to requestId,
+                "clientId" to clientId,
+                "key" to key,
+            ),
+        )
+        val response = sendAndDecodeResponse(target, request)
+        printResponse(response)
+    }
+
+    fun dump(target: NodeTarget) {
+        val requestId = UUID.randomUUID().toString()
+        val request = WireFormat.encode(
+            linkedMapOf(
+                "type" to "CLIENT_DUMP",
+                "requestId" to requestId,
+                "clientId" to "cli",
+            ),
+        )
+        val response = sendAndDecodeResponse(target, request)
+        printResponse(response)
+    }
+
+    fun pushClusterUpdate(target: NodeTarget, payload: ClusterUpdatePayload): DecodedNodeResponse {
+        val requestId = UUID.randomUUID().toString()
+        val nodesJson = payload.nodes.map { node ->
+            linkedMapOf<String, Any?>(
+                "nodeId" to node.nodeId,
+                "host" to node.host,
+                "port" to node.port,
+            )
+        }
+        val request = WireFormat.encode(
+            linkedMapOf(
+                "type" to "CLUSTER_UPDATE",
+                "requestId" to requestId,
+                "clientId" to "cluster-controller",
+                "leaderNodeId" to (payload.leaderNodeId ?: ""),
+                "replicationMode" to payload.replicationMode.wireValue,
+                "replicationFactor" to payload.replicationFactor,
+                "semiSyncAcks" to payload.semiSyncAcks,
+                "minReplicationDelayMs" to payload.minReplicationDelayMs,
+                "maxReplicationDelayMs" to payload.maxReplicationDelayMs,
+                "nodes" to nodesJson,
+            ),
+        )
+        return sendAndDecodeResponse(target, request)
+    }
+
+    private fun sendAndDecodeResponse(
+        target: NodeTarget,
+        request: String,
+    ): DecodedNodeResponse {
+        try {
+            val rawResponse = TcpLineClient.sendAndReadLine(
+                host = target.host,
+                port = target.port,
+                requestLine = request,
+                connectTimeoutMs = CONNECT_TIMEOUT_MS,
+                readTimeoutMs = READ_TIMEOUT_MS,
+            )
+            val msg = WireFormat.decode(rawResponse)
+            val type = WireFormat.getString(msg, "type") ?: ""
+            if (type != "RESPONSE") {
+                throw BusinessLogicException.of(ExceptionCode.PROTOCOL_ERROR, "unexpected response type: $type")
+            }
+            return DecodedNodeResponse(
+                requestId = WireFormat.getString(msg, "requestId") ?: "-",
+                status = WireFormat.getString(msg, "status") ?: "ERROR",
+                errorCode = WireFormat.getString(msg, "errorCode") ?: "-",
+                message = WireFormat.getString(msg, "message") ?: "",
+            )
+        } catch (e: Exception) {
+            throw BusinessLogicException.of(
+                ExceptionCode.NETWORK_ERROR,
+                e.message ?: "cannot connect to ${target.host}:${target.port}",
+            )
+        }
+    }
+
+    private fun printResponse(response: DecodedNodeResponse) {
+        if (response.status == "OK") {
+            println("OK ${response.message}")
+            return
+        }
+        println("ERROR ${response.errorCode} ${response.message}")
+    }
+}
