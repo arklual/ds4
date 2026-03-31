@@ -2,13 +2,17 @@ package ru.arklual.cli.service
 
 import ru.arklual.BusinessLogicException
 import ru.arklual.ExceptionCode
+import ru.arklual.cluster.ClusterMode
 import ru.arklual.cluster.ClusterNode
 import ru.arklual.cluster.ReplicationMode
+import ru.arklual.cluster.Topology
 
 data class ClusterBenchmarkConfigSnapshot(
     val replicationMode: ReplicationMode,
     val replicationFactor: Int,
     val semiSyncAcks: Int,
+    val mode: ClusterMode,
+    val topology: Topology,
 )
 
 object ClusterCommandPrintService {
@@ -33,6 +37,19 @@ object ClusterCommandPrintService {
     @Volatile
     private var maxReplicationDelayMs: Int = 0
 
+    @Volatile
+    private var clusterMode: ClusterMode = ClusterMode.SINGLE
+
+    @Volatile
+    private var topology: Topology = Topology.MESH
+
+    private val leaderNodeIds = linkedSetOf<String>()
+
+    @Volatile
+    private var starCenterId: String? = null
+
+    private const val DEFAULT_MULTI_LEADER_COUNT = 4
+
     fun addNode(nodeId: String, host: String, port: Int) {
         requireNodeIdentity(nodeId, host, port)
         val snapshot = synchronized(stateLock) {
@@ -48,6 +65,9 @@ object ClusterCommandPrintService {
                 replicationFactor = nodes.size
             }
             normalizeSemiSyncUnsafe()
+            if (clusterMode == ClusterMode.MULTI) {
+                recalcLeaderRolesUnsafe()
+            }
             snapshotUnsafe()
         }
 
@@ -70,6 +90,13 @@ object ClusterCommandPrintService {
                 replicationFactor = nodes.size
             }
             normalizeSemiSyncUnsafe()
+            leaderNodeIds.remove(nodeId)
+            if (starCenterId == nodeId) {
+                starCenterId = null
+            }
+            if (clusterMode == ClusterMode.MULTI) {
+                recalcLeaderRolesUnsafe()
+            }
             snapshotUnsafe()
         }
 
@@ -80,15 +107,23 @@ object ClusterCommandPrintService {
     fun listNodes() {
         synchronized(stateLock) {
             println(
-                "cluster: leader=${leaderNodeId ?: "-"} mode=${replicationMode.wireValue} " +
-                    "rf=$replicationFactor k=$semiSyncAcks delayMs=$minReplicationDelayMs..$maxReplicationDelayMs",
+                "cluster: mode=${clusterMode.wireValue} topology=${topology.wireValue} " +
+                    "leader=${leaderNodeId ?: "-"} leaders=[${leaderNodeIds.joinToString(",")}] " +
+                    "starCenter=${starCenterId ?: "-"} " +
+                    "replMode=${replicationMode.wireValue} rf=$replicationFactor k=$semiSyncAcks " +
+                    "delayMs=$minReplicationDelayMs..$maxReplicationDelayMs",
             )
             if (nodes.isEmpty()) {
                 println("nodes: <empty>")
                 return
             }
             nodes.values.sortedBy { it.nodeId }.forEach { node ->
-                println("node: id=${node.nodeId} address=${node.host}:${node.port}")
+                val role = if (clusterMode == ClusterMode.MULTI) {
+                    if (leaderNodeIds.contains(node.nodeId)) "leader" else "follower"
+                } else {
+                    if (node.nodeId == leaderNodeId) "leader" else "follower"
+                }
+                println("node: id=${node.nodeId} address=${node.host}:${node.port} role=$role")
             }
         }
     }
@@ -103,6 +138,50 @@ object ClusterCommandPrintService {
         }
 
         println("setLeader: nodeId=$nodeId")
+        broadcastClusterUpdate(snapshot)
+    }
+
+    fun setMode(modeRaw: String) {
+        val parsedMode = ClusterMode.fromWireValue(modeRaw)
+            ?: throw BusinessLogicException.of(ExceptionCode.CONFIG_ERROR, "unknown mode `$modeRaw`")
+
+        val snapshot = synchronized(stateLock) {
+            clusterMode = parsedMode
+            if (parsedMode == ClusterMode.MULTI) {
+                recalcLeaderRolesUnsafe()
+            } else {
+                leaderNodeIds.clear()
+            }
+            snapshotUnsafe()
+        }
+
+        println("setMode: mode=${parsedMode.wireValue}")
+        broadcastClusterUpdate(snapshot)
+    }
+
+    fun setTopology(topologyRaw: String) {
+        val parsedTopology = Topology.fromWireValue(topologyRaw)
+            ?: throw BusinessLogicException.of(ExceptionCode.CONFIG_ERROR, "unknown topology `$topologyRaw`")
+
+        val snapshot = synchronized(stateLock) {
+            topology = parsedTopology
+            snapshotUnsafe()
+        }
+
+        println("setTopology: topology=${parsedTopology.wireValue}")
+        broadcastClusterUpdate(snapshot)
+    }
+
+    fun setStarCenter(nodeId: String) {
+        val snapshot = synchronized(stateLock) {
+            if (!nodes.containsKey(nodeId)) {
+                throw BusinessLogicException.of(ExceptionCode.UNKNOWN_NODE, nodeId)
+            }
+            starCenterId = nodeId
+            snapshotUnsafe()
+        }
+
+        println("setStarCenter: nodeId=$nodeId")
         broadcastClusterUpdate(snapshot)
     }
 
@@ -199,14 +278,49 @@ object ClusterCommandPrintService {
         }
     }
 
+    fun allNodeTargets(): List<Pair<String, NodeTarget>> {
+        return synchronized(stateLock) {
+            nodes.values.sortedBy { it.nodeId }.map { node ->
+                node.nodeId to NodeTarget(host = node.host, port = node.port)
+            }
+        }
+    }
+
+    fun leaderTargets(): List<Pair<String, NodeTarget>> {
+        return synchronized(stateLock) {
+            if (clusterMode == ClusterMode.MULTI) {
+                nodes.values
+                    .filter { leaderNodeIds.contains(it.nodeId) }
+                    .sortedBy { it.nodeId }
+                    .map { it.nodeId to NodeTarget(host = it.host, port = it.port) }
+            } else {
+                val leader = leaderNodeId?.let { nodes[it] }
+                if (leader != null) {
+                    listOf(leader.nodeId to NodeTarget(host = leader.host, port = leader.port))
+                } else {
+                    emptyList()
+                }
+            }
+        }
+    }
+
     fun benchmarkConfigSnapshot(): ClusterBenchmarkConfigSnapshot {
         return synchronized(stateLock) {
             ClusterBenchmarkConfigSnapshot(
                 replicationMode = replicationMode,
                 replicationFactor = replicationFactor,
                 semiSyncAcks = semiSyncAcks,
+                mode = clusterMode,
+                topology = topology,
             )
         }
+    }
+
+    private fun recalcLeaderRolesUnsafe() {
+        leaderNodeIds.clear()
+        val sorted = nodes.keys.sorted()
+        val leaderCount = DEFAULT_MULTI_LEADER_COUNT.coerceAtMost(sorted.size)
+        sorted.take(leaderCount).forEach { leaderNodeIds.add(it) }
     }
 
     private fun requireNodeIdentity(nodeId: String, host: String, port: Int) {
@@ -279,6 +393,10 @@ object ClusterCommandPrintService {
             semiSyncAcks = semiSyncAcks,
             minReplicationDelayMs = minReplicationDelayMs,
             maxReplicationDelayMs = maxReplicationDelayMs,
+            mode = clusterMode,
+            topology = topology,
+            leaderNodeIds = leaderNodeIds.toList(),
+            starCenterId = starCenterId,
         )
     }
 

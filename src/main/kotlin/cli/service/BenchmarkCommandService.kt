@@ -2,7 +2,7 @@ package ru.arklual.cli.service
 
 import ru.arklual.BusinessLogicException
 import ru.arklual.ExceptionCode
-import ru.arklual.network.TcpLineClient
+import ru.arklual.cluster.ClusterMode
 import ru.arklual.protocol.WireFormat
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
@@ -17,8 +17,6 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 object BenchmarkCommandService {
-    private const val CONNECT_TIMEOUT_MS = 800
-    private const val READ_TIMEOUT_MS = 2000
     private const val RESULT_FILE_PATH = "benchmarks/results.csv"
 
     fun run(
@@ -27,10 +25,18 @@ object BenchmarkCommandService {
         threads: Int,
         putRatio: Double,
         clientIdPrefix: String,
+        keySpace: Int = 10_000,
     ) {
         validateInput(totalOps, threads, putRatio)
 
         val configSnapshot = ClusterCommandPrintService.benchmarkConfigSnapshot()
+
+        val leaderTargets = if (configSnapshot.mode == ClusterMode.MULTI) {
+            ClusterCommandPrintService.leaderTargets()
+        } else {
+            emptyList()
+        }
+
         val putLatenciesMs = Collections.synchronizedList(mutableListOf<Double>())
         val getLatenciesMs = Collections.synchronizedList(mutableListOf<Double>())
         val operationCounter = AtomicInteger(0)
@@ -52,10 +58,24 @@ object BenchmarkCommandService {
                         putRatio = putRatio,
                         random = random,
                         clientId = "$clientIdPrefix-$threadIndex",
+                        keySpace = keySpace,
                     )
 
+                    val effectiveTarget = if (benchRequest.isPut && leaderTargets.isNotEmpty()) {
+                        leaderTargets[random.nextInt(leaderTargets.size)].second
+                    } else if (!benchRequest.isPut && configSnapshot.mode == ClusterMode.MULTI) {
+                        val allTargets = ClusterCommandPrintService.allNodeTargets()
+                        if (allTargets.isNotEmpty()) {
+                            allTargets[random.nextInt(allTargets.size)].second
+                        } else {
+                            target
+                        }
+                    } else {
+                        target
+                    }
+
                     val operationStartNs = System.nanoTime()
-                    val requestFailed = !sendBenchmarkRequest(target, benchRequest.requestLine)
+                    val requestFailed = !NodeClientCommandService.sendBenchmarkRequest(effectiveTarget, benchRequest.requestLine)
                     val operationLatencyMs = (System.nanoTime() - operationStartNs) / 1_000_000.0
 
                     if (benchRequest.isPut) {
@@ -102,17 +122,20 @@ object BenchmarkCommandService {
             getLatenciesMs.size / (elapsedNs / 1_000_000_000.0)
         }
 
-        appendResultCsv(configSnapshot, threads, putRatio, totalOps, "ALL", throughput, allStats)
+        appendResultCsv(configSnapshot, threads, putRatio, totalOps, keySpace, "ALL", throughput, allStats)
         if (putLatenciesMs.isNotEmpty()) {
-            appendResultCsv(configSnapshot, threads, putRatio, putLatenciesMs.size, "PUT", putThroughput, putStats)
+            appendResultCsv(configSnapshot, threads, putRatio, putLatenciesMs.size, keySpace, "PUT", putThroughput, putStats)
         }
         if (getLatenciesMs.isNotEmpty()) {
-            appendResultCsv(configSnapshot, threads, putRatio, getLatenciesMs.size, "GET", getThroughput, getStats)
+            appendResultCsv(configSnapshot, threads, putRatio, getLatenciesMs.size, keySpace, "GET", getThroughput, getStats)
         }
 
         println(
-            "benchmark done: mode=${configSnapshot.replicationMode.wireValue} " +
+            "benchmark done: mode=${configSnapshot.mode.wireValue} " +
+                "topology=${configSnapshot.topology.wireValue} " +
+                "replMode=${configSnapshot.replicationMode.wireValue} " +
                 "rf=${configSnapshot.replicationFactor} k=${configSnapshot.semiSyncAcks} " +
+                "keySpace=$keySpace " +
                 "ops=$totalOps errors=${errorCounter.get()} throughput=${formatDouble(throughput)} ops/sec",
         )
         println(
@@ -148,9 +171,9 @@ object BenchmarkCommandService {
         putRatio: Double,
         random: ThreadLocalRandom,
         clientId: String,
+        keySpace: Int,
     ): BenchmarkRequest {
-        val keyCardinality = 1000
-        val key = "bench-key-${random.nextInt(keyCardinality)}"
+        val key = "bench-key-${random.nextInt(keySpace)}"
         val requestId = UUID.randomUUID().toString()
 
         val isPut = random.nextDouble() < putRatio
@@ -180,27 +203,12 @@ object BenchmarkCommandService {
         return BenchmarkRequest(requestLine = requestLine, isPut = isPut)
     }
 
-    private fun sendBenchmarkRequest(target: NodeTarget, requestLine: String): Boolean {
-        return try {
-            val rawResponse = TcpLineClient.sendAndReadLine(
-                host = target.host,
-                port = target.port,
-                requestLine = requestLine,
-                connectTimeoutMs = CONNECT_TIMEOUT_MS,
-                readTimeoutMs = READ_TIMEOUT_MS,
-            )
-            val msg = WireFormat.decode(rawResponse)
-            WireFormat.getString(msg, "type") == "RESPONSE" && WireFormat.getString(msg, "status") == "OK"
-        } catch (_: Exception) {
-            false
-        }
-    }
-
     private fun appendResultCsv(
         configSnapshot: ClusterBenchmarkConfigSnapshot,
         threads: Int,
         putRatio: Double,
         totalOps: Int,
+        keySpace: Int,
         operationType: String,
         throughput: Double,
         stats: LatencyStats,
@@ -212,7 +220,7 @@ object BenchmarkCommandService {
         }
 
         if (!Files.exists(path) || Files.size(path) == 0L) {
-            val header = "replicationMode,rf,k,threads,putRatio,totalOps,operationType,throughputOpsSec,avgMs,p50Ms,p75Ms,p95Ms,p99Ms"
+            val header = "mode,topology,replicationMode,rf,k,threads,putRatio,keySpace,totalOps,operationType,throughputOpsSec,avgMs,p50Ms,p75Ms,p95Ms,p99Ms"
             Files.write(
                 path,
                 listOf(header),
@@ -223,11 +231,14 @@ object BenchmarkCommandService {
         }
 
         val row = listOf(
+            configSnapshot.mode.wireValue,
+            configSnapshot.topology.wireValue,
             configSnapshot.replicationMode.wireValue,
             configSnapshot.replicationFactor.toString(),
             configSnapshot.semiSyncAcks.toString(),
             threads.toString(),
             formatDouble(putRatio),
+            keySpace.toString(),
             totalOps.toString(),
             operationType,
             formatDouble(throughput),

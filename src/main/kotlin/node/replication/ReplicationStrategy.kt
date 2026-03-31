@@ -5,8 +5,11 @@ import ru.arklual.cluster.ReplicationMode
 
 data class ReplicationOperation(
     val operationId: String,
+    val originNodeId: String,
     val key: String,
     val value: String,
+    val lamport: Long = 0,
+    val versionNodeId: String = "",
 )
 
 data class ReplicationContext(

@@ -2,8 +2,10 @@ package ru.arklual.cli.service
 
 import ru.arklual.BusinessLogicException
 import ru.arklual.ExceptionCode
+import ru.arklual.cluster.ClusterMode
 import ru.arklual.cluster.ClusterNode
 import ru.arklual.cluster.ReplicationMode
+import ru.arklual.cluster.Topology
 import ru.arklual.network.TcpLineClient
 import ru.arklual.protocol.WireFormat
 import java.util.UUID
@@ -16,6 +18,10 @@ data class ClusterUpdatePayload(
     val semiSyncAcks: Int,
     val minReplicationDelayMs: Int,
     val maxReplicationDelayMs: Int,
+    val mode: ClusterMode,
+    val topology: Topology,
+    val leaderNodeIds: List<String>,
+    val starCenterId: String?,
 )
 
 data class DecodedNodeResponse(
@@ -58,7 +64,20 @@ object NodeClientCommandService {
         printResponse(response)
     }
 
-    fun dump(target: NodeTarget) {
+    fun getAndReturn(target: NodeTarget, key: String, clientId: String): DecodedNodeResponse {
+        val requestId = UUID.randomUUID().toString()
+        val request = WireFormat.encode(
+            linkedMapOf(
+                "type" to "CLIENT_GET",
+                "requestId" to requestId,
+                "clientId" to clientId,
+                "key" to key,
+            ),
+        )
+        return sendAndDecodeResponse(target, request)
+    }
+
+    fun dumpAndReturn(target: NodeTarget): DecodedNodeResponse {
         val requestId = UUID.randomUUID().toString()
         val request = WireFormat.encode(
             linkedMapOf(
@@ -67,7 +86,11 @@ object NodeClientCommandService {
                 "clientId" to "cli",
             ),
         )
-        val response = sendAndDecodeResponse(target, request)
+        return sendAndDecodeResponse(target, request)
+    }
+
+    fun dump(target: NodeTarget) {
+        val response = dumpAndReturn(target)
         printResponse(response)
     }
 
@@ -91,10 +114,30 @@ object NodeClientCommandService {
                 "semiSyncAcks" to payload.semiSyncAcks,
                 "minReplicationDelayMs" to payload.minReplicationDelayMs,
                 "maxReplicationDelayMs" to payload.maxReplicationDelayMs,
+                "mode" to payload.mode.wireValue,
+                "topology" to payload.topology.wireValue,
+                "leaderNodeIds" to payload.leaderNodeIds,
+                "starCenterId" to (payload.starCenterId ?: ""),
                 "nodes" to nodesJson,
             ),
         )
         return sendAndDecodeResponse(target, request)
+    }
+
+    fun sendBenchmarkRequest(target: NodeTarget, requestLine: String): Boolean {
+        return try {
+            val rawResponse = TcpLineClient.sendAndReadLine(
+                host = target.host,
+                port = target.port,
+                requestLine = requestLine,
+                connectTimeoutMs = 800,
+                readTimeoutMs = READ_TIMEOUT_MS,
+            )
+            val msg = WireFormat.decode(rawResponse)
+            WireFormat.getString(msg, "type") == "RESPONSE" && WireFormat.getString(msg, "status") == "OK"
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun sendAndDecodeResponse(

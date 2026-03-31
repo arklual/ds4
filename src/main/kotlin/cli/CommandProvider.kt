@@ -4,18 +4,23 @@ import ru.arklual.BusinessLogicException
 import ru.arklual.ExceptionCode
 import ru.arklual.cli.command.AddNodeCommand
 import ru.arklual.cli.command.BenchmarkCommand
+import ru.arklual.cli.command.ClusterDumpCommand
 import ru.arklual.cli.command.CommandDefinition
 import ru.arklual.cli.command.Command
 import ru.arklual.cli.command.DumpCommand
+import ru.arklual.cli.command.GetAllCommand
 import ru.arklual.cli.command.GetCommand
 import ru.arklual.cli.command.ListNodesCommand
 import ru.arklual.cli.command.PutCommand
 import ru.arklual.cli.command.RemoveNodeCommand
 import ru.arklual.cli.command.SetLeaderCommand
+import ru.arklual.cli.command.SetModeCommand
 import ru.arklual.cli.command.SetRFCommand
 import ru.arklual.cli.command.SetReplicationCommand
 import ru.arklual.cli.command.SetReplicationDelayMsCommand
 import ru.arklual.cli.command.SetSemiSyncAcksCommand
+import ru.arklual.cli.command.SetStarCenterCommand
+import ru.arklual.cli.command.SetTopologyCommand
 
 object CommandProvider {
 
@@ -24,13 +29,18 @@ object CommandProvider {
         RemoveNodeCommand,
         ListNodesCommand,
         SetLeaderCommand,
+        SetModeCommand,
+        SetTopologyCommand,
+        SetStarCenterCommand,
         SetReplicationCommand,
         SetRFCommand,
         SetSemiSyncAcksCommand,
         SetReplicationDelayMsCommand,
         PutCommand,
         GetCommand,
+        GetAllCommand,
         DumpCommand,
+        ClusterDumpCommand,
         BenchmarkCommand,
     ).associateBy { it.name.lowercase() }
 

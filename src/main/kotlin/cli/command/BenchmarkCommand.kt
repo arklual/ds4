@@ -11,6 +11,7 @@ class BenchmarkCommand(
     private val threads: Int,
     private val putRatio: Double,
     private val clientId: String,
+    private val keySpace: Int,
 ) : Command {
     override fun execute() {
         BenchmarkCommandService.run(
@@ -19,22 +20,24 @@ class BenchmarkCommand(
             threads = threads,
             putRatio = putRatio,
             clientIdPrefix = clientId,
+            keySpace = keySpace,
         )
     }
 
     companion object : CommandDefinition {
         override val name = "benchmark"
-        override val usage = "benchmark <totalOps> <threads> <putRatio0to1> [--target <nodeId|host:port>] [--client <clientId>]"
+        override val usage = "benchmark <totalOps> <threads> <putRatio0to1> [<keySpace>] [--target <nodeId|host:port>] [--client <clientId>]"
 
         override fun create(args: List<String>): Command {
             val parsed = TargetOptionParser.parse(args, usage)
-            if (parsed.payloadArgs.size != 3) {
+            if (parsed.payloadArgs.size < 3 || parsed.payloadArgs.size > 4) {
                 throw BusinessLogicException.of(ExceptionCode.INCORRECT_ARGS, usage)
             }
 
             val totalOps = parsed.payloadArgs[0].toInt()
             val threads = parsed.payloadArgs[1].toInt()
             val putRatio = parsed.payloadArgs[2].toDouble()
+            val keySpace = if (parsed.payloadArgs.size >= 4) parsed.payloadArgs[3].toInt() else 10_000
 
             return BenchmarkCommand(
                 target = parsed.target,
@@ -42,6 +45,7 @@ class BenchmarkCommand(
                 threads = threads,
                 putRatio = putRatio,
                 clientId = parsed.clientId,
+                keySpace = keySpace,
             )
         }
     }

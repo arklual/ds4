@@ -149,16 +149,24 @@ class FollowerReplicationService(private val selfNodeId: String) {
         follower: ClusterNode,
         operation: ReplicationOperation,
     ): Boolean {
-        val request = WireFormat.encode(
-            linkedMapOf(
-                "type" to "REPL_PUT",
-                "operationId" to operation.operationId,
-                "originNodeId" to selfNodeId,
-                "operationType" to "PUT",
-                "key" to operation.key,
-                "value" to operation.value,
-            ),
+        val fields = linkedMapOf<String, Any?>(
+            "type" to "REPL_PUT",
+            "operationId" to operation.operationId,
+            "originNodeId" to operation.originNodeId,
+            "sourceNodeId" to selfNodeId,
+            "operationType" to "PUT",
+            "key" to operation.key,
+            "value" to operation.value,
         )
+
+        if (operation.lamport > 0 && operation.versionNodeId.isNotBlank()) {
+            fields["version"] = linkedMapOf(
+                "lamport" to operation.lamport,
+                "nodeId" to operation.versionNodeId,
+            )
+        }
+
+        val request = WireFormat.encode(fields)
 
         return try {
             val responseRaw = TcpLineClient.sendAndReadLine(
@@ -173,7 +181,7 @@ class FollowerReplicationService(private val selfNodeId: String) {
             val type = WireFormat.getString(msg, "type") ?: ""
             val operationId = WireFormat.getString(msg, "operationId") ?: ""
             val status = WireFormat.getString(msg, "status") ?: ""
-            type == "ACK" && operationId == operation.operationId && status == "OK"
+            (type == "ACK" || type == "REPL_ACK") && operationId == operation.operationId && status == "OK"
         } catch (_: Exception) {
             false
         }

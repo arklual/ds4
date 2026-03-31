@@ -94,6 +94,28 @@ object WireFormat {
         getInt(msg, key)
             ?: throw BusinessLogicException.of(ExceptionCode.PROTOCOL_ERROR, "missing or non-integer field: $key")
 
+    fun getLong(msg: Map<String, Any?>, key: String): Long? {
+        val v = msg[key] ?: return null
+        return when (v) {
+            is Number -> v.toLong()
+            is String -> v.toLongOrNull()
+            else -> null
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    fun getObject(msg: Map<String, Any?>, key: String): Map<String, Any?>? {
+        val raw = msg[key] ?: return null
+        return raw as? Map<String, Any?>
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    fun getStringList(msg: Map<String, Any?>, key: String): List<String> {
+        val raw = msg[key] ?: return emptyList()
+        val list = raw as? List<*> ?: return emptyList()
+        return list.map { it.toString() }
+    }
+
     @Suppress("UNCHECKED_CAST")
     fun getNodesList(msg: Map<String, Any?>): List<Map<String, Any?>> {
         val raw = msg["nodes"] ?: return emptyList()
