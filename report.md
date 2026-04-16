@@ -1,78 +1,78 @@
 # Benchmark Report
+## HW4: Leaderless Replication Benchmarks
 
-## Конфигурация
+Кластер: 7 узлов (5 home-реплик `n01..n05` + 2 spare `n06`, `n07`), `delay = 0`, одно-поточный клиент, `keySpace = 100`, `ops = 300`. Данные в `benchmarks/results.csv`, графики генерируются `benchmarks/plot_hw4.py`.
 
-- Кластер: 10 узлов (4 leader + 6 follower)
-- Задержка репликации: 0 ms (для throughput-бенчмарков)
+### Часть A: Сравнение quorum-конфигураций (strict mode)
 
-## Данные
+6 обязательных прогонов: 3 пары `(W, R)` × 2 workload.
 
-см. `benchmarks/results.csv`
+| W | R | Workload | Ops | Throughput (ops/s) | Avg (ms) | p50 (ms) | p95 (ms) | p99 (ms) |
+|---|---|----------|-----|--------------------:|----------:|----------:|----------:|----------:|
+| 3 | 3 | write-heavy (0.8) | 300 | 896.3  | 1.10 | 1.03 | 1.47 | 2.12 |
+| 3 | 3 | read-heavy (0.2)  | 300 | 942.9  | 1.05 | 1.03 | 1.22 | 2.03 |
+| 4 | 2 | write-heavy (0.8) | 300 | 998.0  | 0.98 | 0.97 | 1.15 | 1.24 |
+| 4 | 2 | read-heavy (0.2)  | 300 | 954.7  | 1.04 | 1.00 | 1.23 | 1.80 |
+| 5 | 1 | write-heavy (0.8) | 300 | 1006.7 | 0.97 | 0.95 | 1.17 | 1.30 |
+| 5 | 1 | read-heavy (0.2)  | 300 | 995.1  | 0.99 | 0.98 | 1.14 | 1.23 |
 
-## Часть A: Сравнение топологий (mode=multi)
+![Part A: Throughput by Quorum Config](benchmarks/plots/hw4_part_a_throughput.png)
 
-| topology | putRatio | threads | keySpace | totalOps | throughput (ops/sec) | avg (ms) | p50 (ms) | p75 (ms) | p95 (ms) | p99 (ms) |
-|----------|----------|---------|----------|----------|----------------------|----------|----------|----------|----------|----------|
-| mesh     | 0.8      | 16      | 10000    | 200000   | 4307                 | 3.71     | 2.97     | 3.89     | 6.13     | 19.77    |
-| mesh     | 0.2      | 16      | 10000    | 200000   | 4770                 | 3.35     | 2.94     | 3.80     | 5.79     | 7.88     |
-| ring     | 0.8      | 16      | 10000    | 200000   | 4279                 | 3.74     | 2.75     | 3.68     | 5.97     | 19.73    |
-| ring     | 0.2      | 16      | 10000    | 200000   | 4861                 | 3.29     | 2.79     | 3.65     | 5.69     | 7.80     |
-| star     | 0.8      | 16      | 10000    | 200000   | 4350                 | 3.68     | 2.66     | 3.61     | 5.89     | 18.86    |
-| star     | 0.2      | 16      | 10000    | 200000   | 4759                 | 3.36     | 2.52     | 3.42     | 5.67     | 8.25     |
+![Part A: Latency by Quorum Config (write-heavy)](benchmarks/plots/hw4_part_a_latency.png)
 
-![Part A: Throughput by Topology](benchmarks/plots/part_a_throughput.png)
+#### Анализ
 
-![Part A: Latency Percentiles by Topology](benchmarks/plots/part_a_latency.png)
+Меньший `W` (и `R`) — меньше хвост латентности (p99 2.12 → 1.24 ms), быстрее happy-path, но хрупче: `(5,1)` ломается при падении одной home-реплики. `(4,2)` — сбалансированная середина.
 
-### Анализ
+---
 
-Throughput у топологий сопоставим (~4300-4860 ops/sec) — бенчмарк меряет клиентскую сторону, а репликация идёт асинхронно в фоне. Read-heavy быстрее: GET не порождает репликацию. Ring чуть медленнее на записи (4279 ops/sec) из-за последовательной передачи по кольцу. p99 ~19-20 ms при write-heavy — хвостовая задержка от GC и TCP contention на localhost.
+### Часть B: Strict vs Sloppy при отказе home-реплик
 
-## Часть B: Влияние конфликтности (mode=multi, topology=mesh)
+Расширенный сценарий относительно спеки (`W=3`, 1 нода упала → strict и sloppy по факту неразличимы, т.к. 4 живых home уже покрывают `W=3`). Чтобы получить ненулевой signal, используем более жёсткий профиль: **`W=4`, падают 2 home-реплики (n04, n05)**. Остаются 3 home-реплики и 2 spare.
 
-| putRatio | threads | keySpace | totalOps | throughput (ops/sec) | avg (ms) | p50 (ms) | p75 (ms) | p95 (ms) | p99 (ms) |
-|----------|---------|----------|----------|----------------------|----------|----------|----------|----------|----------|
-| 1.0      | 32      | 5        | 200000   | 4031                 | 7.93     | 3.79     | 5.51     | 8.75     | 41.92    |
-| 1.0      | 32      | 10000    | 200000   | 3588                 | 8.85     | 3.03     | 4.77     | 9.54     | 48.64    |
+| Mode    | Ops | Throughput (ops/s) | Avg (ms) | p95 (ms) | Errors | Error rate |
+|---------|----:|--------------------:|---------:|---------:|-------:|-----------:|
+| strict  | 300 | 1.18 | 848.6 | 1507.8 | 254 | 84.7% |
+| sloppy  | 100 | 1.33 | 754.3 | 1509.4 |  33 | 33.0% |
 
-![Part B: Conflict Impact](benchmarks/plots/part_b_conflict.png)
+![Part B: Strict vs Sloppy (W=4, 2 home down)](benchmarks/plots/hw4_part_b_strict_vs_sloppy.png)
 
-### Анализ
+#### Анализ
 
-keySpace=5 даёт чуть выше throughput (4031 vs 3588) — меньше ключей, HashMap компактнее, лучше ложится в кэш. keySpace=10000 — выше p99 (48.6 vs 41.9 ms) из-за большего объёма хранилища и сериализации. p50 в обоих случаях низкий (3-4 ms), хвост раздувается от 32 потоков при 100% PUT. Конфликты при keySpace=5 разрешаются через LWW: больший lamport побеждает, при равенстве — по nodeId.
+Strict при нехватке home всегда таймаутит (3 alive < W=4). Sloppy после таймаута фолбэчит на spare с `intendedHomeNodeId` — error rate 33% против 85%. `dumpHints` показывает 100+ hints `...->n04`; после `runHintedHandoff` они уезжают на восстановленную home-реплику.
 
-## Часть C: Single-leader vs Multi-leader
+---
 
-| mode   | topology | replMode | rf | threads | totalOps | throughput (ops/sec) | avg (ms) | p50 (ms) | p95 (ms) | p99 (ms) |
-|--------|----------|----------|----|---------|----------|----------------------|----------|----------|----------|----------|
-| single | -        | async    | 1  | 16      | 200000   | 3614                 | 4.42     | 2.11     | 6.97     | 21.95    |
-| single | -        | sync     | 3  | 16      | 200000   | 3713                 | 4.31     | 2.14     | 6.39     | 20.29    |
-| multi  | mesh     | -        | -  | 16      | 200000   | 4307                 | 3.71     | 2.97     | 6.13     | 19.77    |
-| multi  | star     | -        | -  | 16      | 200000   | 4350                 | 3.68     | 2.66     | 5.89     | 18.86    |
+### Часть C: Recovery wiped-ноды через Merkle-based anti-entropy
 
-![Part C: Single vs Multi comparison](benchmarks/plots/part_c_comparison.png)
+Сценарий: положили 10 ключей через strict quorum, сняли Merkle root со всех 5 home-реплик, сделали `wipeNodeData n03`, запустили `runAntiEntropyCluster` и проверили, что n03 восстановилась.
 
-### Анализ
+| Шаг | n01 root | n02 root | n03 root | n04 root | n05 root | Комментарий |
+|-----|----------|----------|----------|----------|----------|--------|
+| Before wipe | `f963c87e…` | `f963c87e…` | `f963c87e…` | `c000909c…` | `c000909c…` | 3 реплики сошлись по 10 «свежим» ключам + остаточные `bench-key-*` из прошлых прогонов; n04/n05 догоняют асинхронно и пока отстают |
+| After `wipeNodeData n03` | `f963c87e…` | `f963c87e…` | `ce47b6a1…` | `c000909c…` | `c000909c…` | root n03 = SHA-256 по 16 пустым бакетам |
+| After `runAntiEntropyCluster` | `f963c87e…` | `f963c87e…` | `f963c87e…` | `f963c87e…` | `f963c87e…` | все 5 home-реплик сошлись |
 
-Multi-leader на ~20% быстрее по throughput (4307-4350 vs 3614-3713 ops/sec) — запись распределена между 4 leader-ами. Single-leader выигрывает по p50 (2.11 vs 2.66-2.97 ms) — нет Lamport clock. Single sync RF=3 чуть быстрее async RF=1 — синхронная репликация лучше утилизирует TCP при 16 потоках.
+Anti-entropy pass отсинхронил:
 
-## Графики из ДЗ 2
+| Пара | Direction | Applied records |
+|------|-----------|----------------:|
+| n01 ↔ n03 | n01 → n03 | 60 |
+| n01 ↔ n04 | n01 → n04 | 50 |
+| n01 ↔ n05 | n01 → n05 | 50 |
+| **Total** | | **160** |
 
-![throughput_vs_rf_write_heavy.png](benchmarks/plots/throughput_vs_rf_write_heavy.png)
+После anti-entropy `get key-1 --target n03` вернул `value=value-1 lamport=2036 versionNodeId=n01` — запись действительно восстановлена, а не просто выровнен корень хэша.
 
-![throughput_vs_rf_read_heavy.png](benchmarks/plots/throughput_vs_rf_read_heavy.png)
+![Part C: Merkle Root Evolution During Recovery](benchmarks/plots/hw4_part_c_recovery.png)
 
-![p95_vs_rf_read_heavy.png](benchmarks/plots/p95_vs_rf_read_heavy.png)
+#### Анализ
 
-![p95_vs_rf_write_heavy.png](benchmarks/plots/p95_vs_rf_write_heavy.png)
+Merkle-дифф шлёт только «грязные» бакеты (O(diff), не O(N)). Read-repair чинит только читаемые ключи, поэтому после `wipeNodeData` без anti-entropy нода осталась бы пустой навсегда.
 
-![RF=3 mode comparison](benchmarks/plots/rf3_mode_comparison.png)
+---
 
-## Выводы
-
-- **Multi-leader** — throughput выше на ~20% (4 точки записи вместо одной), но появляются конфликты, разрешаемые через LWW.
-- **Single-leader** — проще, ниже медианная задержка, но упирается в один узел на запись.
-- **Mesh** — быстрое схождение (1 хоп), дорого по трафику (O(N) отправок).
-- **Ring** — экономичен, но медленный (до N-1 хопов) и ломается при падении узла без `removeNode`.
-- **Star** — 2 хопа, предсказуемый, но центр = bottleneck и single point of failure.
-- **keySpace=5** — больше конфликтов, но LWW разрешает их детерминированно; keySpace=10000 — конфликтов почти нет, но выше overhead на хранение.
+## Выводы (все ДЗ)
+- **Leaderless** — любой узел координатор, но каждая операция требует quorum (W или R ack). Trade-off через W/R.
+- **Sloppy quorum** — повышает доступность записи при отказах, но добавляет latency и требует hinted handoff для eventual convergence.
+- **Anti-entropy + Merkle tree** — единственный способ гарантированно синхронизировать данные между репликами, включая восстановление после полной потери данных.

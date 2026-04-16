@@ -31,10 +31,10 @@ object BenchmarkCommandService {
 
         val configSnapshot = ClusterCommandPrintService.benchmarkConfigSnapshot()
 
-        val leaderTargets = if (configSnapshot.mode == ClusterMode.MULTI) {
-            ClusterCommandPrintService.leaderTargets()
-        } else {
-            emptyList()
+        val leaderTargets = when (configSnapshot.mode) {
+            ClusterMode.MULTI -> ClusterCommandPrintService.leaderTargets()
+            ClusterMode.LEADERLESS -> ClusterCommandPrintService.allNodeTargets()
+            else -> emptyList()
         }
 
         val putLatenciesMs = Collections.synchronizedList(mutableListOf<Double>())
@@ -61,7 +61,9 @@ object BenchmarkCommandService {
                         keySpace = keySpace,
                     )
 
-                    val effectiveTarget = if (benchRequest.isPut && leaderTargets.isNotEmpty()) {
+                    val effectiveTarget = if (configSnapshot.mode == ClusterMode.LEADERLESS && leaderTargets.isNotEmpty()) {
+                        leaderTargets[random.nextInt(leaderTargets.size)].second
+                    } else if (benchRequest.isPut && leaderTargets.isNotEmpty()) {
                         leaderTargets[random.nextInt(leaderTargets.size)].second
                     } else if (!benchRequest.isPut && configSnapshot.mode == ClusterMode.MULTI) {
                         val allTargets = ClusterCommandPrintService.allNodeTargets()
@@ -220,7 +222,7 @@ object BenchmarkCommandService {
         }
 
         if (!Files.exists(path) || Files.size(path) == 0L) {
-            val header = "mode,topology,replicationMode,rf,k,threads,putRatio,keySpace,totalOps,operationType,throughputOpsSec,avgMs,p50Ms,p75Ms,p95Ms,p99Ms"
+            val header = "mode,topology,replicationMode,rf,k,W,R,quorumMode,threads,putRatio,keySpace,totalOps,operationType,throughputOpsSec,avgMs,p50Ms,p75Ms,p95Ms,p99Ms"
             Files.write(
                 path,
                 listOf(header),
@@ -236,6 +238,9 @@ object BenchmarkCommandService {
             configSnapshot.replicationMode.wireValue,
             configSnapshot.replicationFactor.toString(),
             configSnapshot.semiSyncAcks.toString(),
+            configSnapshot.writeQuorum.toString(),
+            configSnapshot.readQuorum.toString(),
+            configSnapshot.writeQuorumMode,
             threads.toString(),
             formatDouble(putRatio),
             keySpace.toString(),

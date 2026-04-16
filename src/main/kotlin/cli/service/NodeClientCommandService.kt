@@ -22,6 +22,11 @@ data class ClusterUpdatePayload(
     val topology: Topology,
     val leaderNodeIds: List<String>,
     val starCenterId: String?,
+    val homeReplicaIds: List<String> = emptyList(),
+    val spareNodeIds: List<String> = emptyList(),
+    val writeQuorum: Int = 3,
+    val readQuorum: Int = 3,
+    val writeQuorumMode: String = "strict",
 )
 
 data class DecodedNodeResponse(
@@ -33,7 +38,7 @@ data class DecodedNodeResponse(
 
 object NodeClientCommandService {
     private const val CONNECT_TIMEOUT_MS = 1000
-    private const val READ_TIMEOUT_MS = 2000
+    private const val READ_TIMEOUT_MS = 5000
 
     fun put(target: NodeTarget, key: String, value: String, clientId: String) {
         val requestId = UUID.randomUUID().toString()
@@ -118,10 +123,56 @@ object NodeClientCommandService {
                 "topology" to payload.topology.wireValue,
                 "leaderNodeIds" to payload.leaderNodeIds,
                 "starCenterId" to (payload.starCenterId ?: ""),
+                "homeReplicaIds" to payload.homeReplicaIds,
+                "spareNodeIds" to payload.spareNodeIds,
+                "writeQuorum" to payload.writeQuorum,
+                "readQuorum" to payload.readQuorum,
+                "writeQuorumMode" to payload.writeQuorumMode,
                 "nodes" to nodesJson,
             ),
         )
         return sendAndDecodeResponse(target, request)
+    }
+
+    fun sendAndPrint(target: NodeTarget, messageType: String) {
+        val requestId = UUID.randomUUID().toString()
+        val request = WireFormat.encode(
+            linkedMapOf(
+                "type" to messageType,
+                "requestId" to requestId,
+                "clientId" to "cli",
+            ),
+        )
+        val rawResponse = TcpLineClient.sendAndReadLine(
+            host = target.host,
+            port = target.port,
+            requestLine = request,
+            connectTimeoutMs = CONNECT_TIMEOUT_MS,
+            readTimeoutMs = 5000,
+        )
+        val msg = WireFormat.decode(rawResponse)
+        val status = WireFormat.getString(msg, "status") ?: ""
+        val message = WireFormat.getString(msg, "message") ?: ""
+        val rootHash = WireFormat.getString(msg, "rootHash")
+        if (rootHash != null) {
+            println("OK rootHash=$rootHash")
+        } else if (status == "OK") {
+            println("OK $message")
+        } else {
+            val errorCode = WireFormat.getString(msg, "errorCode") ?: ""
+            println("ERROR $errorCode $message")
+        }
+    }
+
+    fun sendRawAndReturn(target: NodeTarget, requestLine: String): Map<String, Any?> {
+        val rawResponse = TcpLineClient.sendAndReadLine(
+            host = target.host,
+            port = target.port,
+            requestLine = requestLine,
+            connectTimeoutMs = CONNECT_TIMEOUT_MS,
+            readTimeoutMs = 10000,
+        )
+        return WireFormat.decode(rawResponse)
     }
 
     fun sendBenchmarkRequest(target: NodeTarget, requestLine: String): Boolean {

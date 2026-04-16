@@ -1,4 +1,4 @@
-# Distributed KV Store — Multi-Leader Replication
+# Distributed KV Store — Leaderless / Multi-Leader / Single-Leader Replication
 
 ## Сборка и запуск
 
@@ -200,6 +200,92 @@ setReplicationDelayMs <min> <max>
 - `benchmark <totalOps> <threads> <putRatio> [<keySpace>] [--target <nodeId>] [--client <clientId>]`
 
 Результаты сохраняются в `benchmarks/results.csv`.
+
+## Leaderless Mode (HW4)
+
+### Архитектура
+
+В leaderless-режиме **нет фиксированного лидера**. Любой узел (home-реплика или spare) может принять запрос и стать **координатором**.
+
+**Фиксированная модель кластера:** 7 узлов = 5 home-реплик + 2 spare-узла. Все ключи реплицируются на одни и те же 5 home-реплик (без consistent hashing).
+
+### Quorum-модель
+
+- `N = 5` (фиксировано)
+- `W` и `R` конфигурируются через CLI (`setQuorum <W> <R>`)
+- Обязательно: `W + R > 5`, `1 <= W <= 5`, `1 <= R <= 5`
+
+### Write Path (Strict Quorum)
+
+1. Координатор инкрементирует Lamport clock
+2. Создаёт `operationId` и `version = (lamport, nodeId)`
+3. Рассылает `REPL_WRITE` всем 5 home-репликам
+4. Ждёт W подтверждений от home-реплик
+5. При нехватке ACK: `NOT_ENOUGH_REPLICAS`
+
+### Sloppy Quorum (только для записи)
+
+Если в режиме `sloppy` не набрано W ack от home-реплик:
+1. Координатор дополнительно отправляет запись на spare-узлы
+2. Spare-узлы сохраняют данные как **HintRecord** (не в основной store)
+3. ACK от spare-узлов засчитываются в W
+
+### Hinted Handoff
+
+- `runHintedHandoff [--target <nodeId>]` — доставка hints с spare-узла на home-реплику
+- После успешной доставки hint удаляется
+- Hints не участвуют в чтении и не включаются в Merkle tree
+
+### Read Path + Async Read-Repair
+
+1. Координатор отправляет `READ_QUERY` всем 5 home-репликам
+2. Ждёт R ответов, выбирает запись с максимальной версией
+3. Возвращает клиенту
+4. Асинхронно исправляет stale home-реплики (read-repair)
+
+### Merkle Tree и Anti-Entropy
+
+- 16 бакетов, `bucket = abs(hash(key)) % 16`
+- SHA-256 хэш для каждого бакета (записи отсортированы по key)
+- `showMerkleRoot <nodeId>` — показать root hash
+- `runAntiEntropyCluster` — cluster-wide anti-entropy по home-репликам
+- Дерево строится только по основному store (без hints)
+
+### Recovery после потери данных
+
+- `wipeNodeData <nodeId>` — очистить все данные узла
+- `runAntiEntropyCluster` — восстановить wiped home-реплику через Merkle-based diff
+
+### Модули leaderless
+
+```
+node/leaderless/
+├── LeaderlessWriteCoordinator.kt   # Координация quorum-записи
+├── LeaderlessReadCoordinator.kt    # Координация quorum-чтения + read-repair
+├── LeaderlessReplicationService.kt # Отправка REPL_WRITE/READ_QUERY
+├── HintStore.kt                    # In-memory хранилище hints
+├── MerkleTree.kt                   # 16-бакетное Merkle-дерево (SHA-256)
+└── LeaderlessMetrics.kt            # Метрики (staleReads, readRepairs, hints, ...)
+```
+
+### CLI-команды leaderless
+
+- `setHomeReplicas <id1> <id2> <id3> <id4> <id5>`
+- `setSpareNodes <id1> <id2>`
+- `setQuorum <W> <R>` (W+R>5)
+- `setWriteQuorumMode strict|sloppy`
+- `dumpHints [--target <nodeId>]`
+- `runHintedHandoff [--target <nodeId>]`
+- `showMerkleRoot <nodeId>`
+- `wipeNodeData <nodeId>`
+- `runAntiEntropyCluster`
+
+### Протокол leaderless
+
+**Write:** `REPL_WRITE` / `REPL_WRITE_ACK`
+**Read:** `READ_QUERY` / `READ_RESPONSE`
+**Handoff:** `HINTED_HANDOFF_TRANSFER` / `HINTED_HANDOFF_ACK`
+**Merkle:** `MERKLE_ROOT_REQUEST/RESPONSE`, `MERKLE_DIFF_REQUEST/RESPONSE`, `MERKLE_RECORDS_TRANSFER/ACK`
 
 ## Запуск бенчмарков
 

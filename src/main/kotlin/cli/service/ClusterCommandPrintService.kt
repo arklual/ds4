@@ -13,6 +13,9 @@ data class ClusterBenchmarkConfigSnapshot(
     val semiSyncAcks: Int,
     val mode: ClusterMode,
     val topology: Topology,
+    val writeQuorum: Int = 3,
+    val readQuorum: Int = 3,
+    val writeQuorumMode: String = "strict",
 )
 
 object ClusterCommandPrintService {
@@ -47,6 +50,18 @@ object ClusterCommandPrintService {
 
     @Volatile
     private var starCenterId: String? = null
+
+    private val homeReplicaIds = linkedSetOf<String>()
+    private val spareNodeIds = linkedSetOf<String>()
+
+    @Volatile
+    private var writeQuorum: Int = 3
+
+    @Volatile
+    private var readQuorum: Int = 3
+
+    @Volatile
+    private var writeQuorumMode: String = "strict"
 
     private const val DEFAULT_MULTI_LEADER_COUNT = 4
 
@@ -106,22 +121,36 @@ object ClusterCommandPrintService {
 
     fun listNodes() {
         synchronized(stateLock) {
-            println(
-                "cluster: mode=${clusterMode.wireValue} topology=${topology.wireValue} " +
-                    "leader=${leaderNodeId ?: "-"} leaders=[${leaderNodeIds.joinToString(",")}] " +
-                    "starCenter=${starCenterId ?: "-"} " +
-                    "replMode=${replicationMode.wireValue} rf=$replicationFactor k=$semiSyncAcks " +
-                    "delayMs=$minReplicationDelayMs..$maxReplicationDelayMs",
-            )
+            if (clusterMode == ClusterMode.LEADERLESS) {
+                println(
+                    "cluster: mode=leaderless " +
+                        "homeReplicas=[${homeReplicaIds.joinToString(",")}] " +
+                        "spareNodes=[${spareNodeIds.joinToString(",")}] " +
+                        "W=$writeQuorum R=$readQuorum quorumMode=$writeQuorumMode " +
+                        "delayMs=$minReplicationDelayMs..$maxReplicationDelayMs",
+                )
+            } else {
+                println(
+                    "cluster: mode=${clusterMode.wireValue} topology=${topology.wireValue} " +
+                        "leader=${leaderNodeId ?: "-"} leaders=[${leaderNodeIds.joinToString(",")}] " +
+                        "starCenter=${starCenterId ?: "-"} " +
+                        "replMode=${replicationMode.wireValue} rf=$replicationFactor k=$semiSyncAcks " +
+                        "delayMs=$minReplicationDelayMs..$maxReplicationDelayMs",
+                )
+            }
             if (nodes.isEmpty()) {
                 println("nodes: <empty>")
                 return
             }
             nodes.values.sortedBy { it.nodeId }.forEach { node ->
-                val role = if (clusterMode == ClusterMode.MULTI) {
-                    if (leaderNodeIds.contains(node.nodeId)) "leader" else "follower"
-                } else {
-                    if (node.nodeId == leaderNodeId) "leader" else "follower"
+                val role = when (clusterMode) {
+                    ClusterMode.LEADERLESS -> when {
+                        homeReplicaIds.contains(node.nodeId) -> "home"
+                        spareNodeIds.contains(node.nodeId) -> "spare"
+                        else -> "unassigned"
+                    }
+                    ClusterMode.MULTI -> if (leaderNodeIds.contains(node.nodeId)) "leader" else "follower"
+                    ClusterMode.SINGLE -> if (node.nodeId == leaderNodeId) "leader" else "follower"
                 }
                 println("node: id=${node.nodeId} address=${node.host}:${node.port} role=$role")
             }
@@ -242,6 +271,86 @@ object ClusterCommandPrintService {
         broadcastClusterUpdate(snapshot)
     }
 
+    fun setHomeReplicas(ids: List<String>) {
+        val snapshot = synchronized(stateLock) {
+            if (ids.size != 5) {
+                throw BusinessLogicException.of(ExceptionCode.CONFIG_ERROR, "exactly 5 home replica IDs required")
+            }
+            for (id in ids) {
+                if (!nodes.containsKey(id)) {
+                    throw BusinessLogicException.of(ExceptionCode.UNKNOWN_NODE, id)
+                }
+            }
+            val overlap = ids.toSet().intersect(spareNodeIds)
+            if (overlap.isNotEmpty()) {
+                throw BusinessLogicException.of(ExceptionCode.CONFIG_ERROR, "nodes cannot be both home and spare: $overlap")
+            }
+            homeReplicaIds.clear()
+            homeReplicaIds.addAll(ids)
+            snapshotUnsafe()
+        }
+
+        println("setHomeReplicas: [${ids.joinToString(",")}]")
+        broadcastClusterUpdate(snapshot)
+    }
+
+    fun setSpareNodes(ids: List<String>) {
+        val snapshot = synchronized(stateLock) {
+            if (ids.size != 2) {
+                throw BusinessLogicException.of(ExceptionCode.CONFIG_ERROR, "exactly 2 spare node IDs required")
+            }
+            for (id in ids) {
+                if (!nodes.containsKey(id)) {
+                    throw BusinessLogicException.of(ExceptionCode.UNKNOWN_NODE, id)
+                }
+            }
+            val overlap = ids.toSet().intersect(homeReplicaIds)
+            if (overlap.isNotEmpty()) {
+                throw BusinessLogicException.of(ExceptionCode.CONFIG_ERROR, "nodes cannot be both home and spare: $overlap")
+            }
+            spareNodeIds.clear()
+            spareNodeIds.addAll(ids)
+            snapshotUnsafe()
+        }
+
+        println("setSpareNodes: [${ids.joinToString(",")}]")
+        broadcastClusterUpdate(snapshot)
+    }
+
+    fun setQuorum(w: Int, r: Int) {
+        val snapshot = synchronized(stateLock) {
+            if (w < 1 || w > 5) {
+                throw BusinessLogicException.of(ExceptionCode.CONFIG_ERROR, "W must be in range 1..5")
+            }
+            if (r < 1 || r > 5) {
+                throw BusinessLogicException.of(ExceptionCode.CONFIG_ERROR, "R must be in range 1..5")
+            }
+            if (w + r <= 5) {
+                throw BusinessLogicException.of(ExceptionCode.CONFIG_ERROR, "W + R must be > 5 (N=5)")
+            }
+            writeQuorum = w
+            readQuorum = r
+            snapshotUnsafe()
+        }
+
+        println("setQuorum: W=$w R=$r")
+        broadcastClusterUpdate(snapshot)
+    }
+
+    fun setWriteQuorumMode(mode: String) {
+        val normalized = mode.lowercase()
+        val snapshot = synchronized(stateLock) {
+            if (normalized != "strict" && normalized != "sloppy") {
+                throw BusinessLogicException.of(ExceptionCode.CONFIG_ERROR, "writeQuorumMode must be 'strict' or 'sloppy'")
+            }
+            writeQuorumMode = normalized
+            snapshotUnsafe()
+        }
+
+        println("setWriteQuorumMode: $normalized")
+        broadcastClusterUpdate(snapshot)
+    }
+
     fun setReplicationDelayMs(minDelayMs: Int, maxDelayMs: Int) {
         val snapshot = synchronized(stateLock) {
             if (minDelayMs < 0 || maxDelayMs < 0 || minDelayMs > maxDelayMs) {
@@ -304,6 +413,15 @@ object ClusterCommandPrintService {
         }
     }
 
+    fun homeReplicaTargets(): List<Pair<String, NodeTarget>> {
+        return synchronized(stateLock) {
+            homeReplicaIds.mapNotNull { id ->
+                val node = nodes[id] ?: return@mapNotNull null
+                id to NodeTarget(host = node.host, port = node.port)
+            }
+        }
+    }
+
     fun benchmarkConfigSnapshot(): ClusterBenchmarkConfigSnapshot {
         return synchronized(stateLock) {
             ClusterBenchmarkConfigSnapshot(
@@ -312,6 +430,9 @@ object ClusterCommandPrintService {
                 semiSyncAcks = semiSyncAcks,
                 mode = clusterMode,
                 topology = topology,
+                writeQuorum = writeQuorum,
+                readQuorum = readQuorum,
+                writeQuorumMode = writeQuorumMode,
             )
         }
     }
@@ -397,6 +518,11 @@ object ClusterCommandPrintService {
             topology = topology,
             leaderNodeIds = leaderNodeIds.toList(),
             starCenterId = starCenterId,
+            homeReplicaIds = homeReplicaIds.toList(),
+            spareNodeIds = spareNodeIds.toList(),
+            writeQuorum = writeQuorum,
+            readQuorum = readQuorum,
+            writeQuorumMode = writeQuorumMode,
         )
     }
 

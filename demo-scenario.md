@@ -2,32 +2,14 @@
 
 ## Подготовка
 
-1) Собрать проект:
-```bash
-mvn clean package
-```
-
-2) Поднять 10 нод (в отдельных терминалах):
+Поднять 7 нод и CLI:
 ```bash
 JAR=target/ds_hw_2-1.0-SNAPSHOT-jar-with-dependencies.jar
-java -jar $JAR node n01 127.0.0.1 9101
-java -jar $JAR node n02 127.0.0.1 9102
-java -jar $JAR node n03 127.0.0.1 9103
-java -jar $JAR node n04 127.0.0.1 9104
-java -jar $JAR node n05 127.0.0.1 9105
-java -jar $JAR node n06 127.0.0.1 9106
-java -jar $JAR node n07 127.0.0.1 9107
-java -jar $JAR node n08 127.0.0.1 9108
-java -jar $JAR node n09 127.0.0.1 9109
-java -jar $JAR node n10 127.0.0.1 9110
-```
-
-3) Запустить CLI:
-```bash
+for i in 1 2 3 4 5 6 7; do java -jar $JAR node n0$i 127.0.0.1 $((9100+i)) & done
 java -jar $JAR cli
 ```
 
-4) Зарегистрировать все ноды:
+Настроить кластер:
 ```
 addNode n01 127.0.0.1 9101
 addNode n02 127.0.0.1 9102
@@ -36,293 +18,215 @@ addNode n04 127.0.0.1 9104
 addNode n05 127.0.0.1 9105
 addNode n06 127.0.0.1 9106
 addNode n07 127.0.0.1 9107
-addNode n08 127.0.0.1 9108
-addNode n09 127.0.0.1 9109
-addNode n10 127.0.0.1 9110
+setMode leaderless
+setHomeReplicas n01 n02 n03 n04 n05
+setSpareNodes n06 n07
 ```
-
-5) Переключить в multi-leader режим:
-```
-setMode multi
-```
-
-6) Проверить состояние:
-```
-listNodes
-```
-**Ожидаемо:** n01, n02, n03, n04 — leader; n05..n10 — follower.
 
 ---
 
-## Сценарий 1: конфликт на одном ключе
+## Сценарий 1 (HW4): strict quorum и stale read
 
-### 1a: Конкурентные PUT на двух разных leader
+```
+setQuorum 3 3
+setWriteQuorumMode strict
+setReplicationDelayMs 2000 3000
 
-Ставим большую задержку, чтобы успеть увидеть расхождение до схождения:
+put key1 value1 --target n01
+getAll key1
 ```
-setTopology mesh
-setReplicationDelayMs 5000 10000
-```
+**Ожидаемо:** часть home-реплик ещё не получила данные (stale из-за задержки).
 
-Пишем на два разных leader-узла один и тот же ключ:
 ```
-put conflict-key valueA --target n01
-put conflict-key valueB --target n02
+get key1 --target n02
 ```
+**Ожидаемо:** координатор опрашивает R=3 реплик, выбирает новейшую версию, возвращает `value1`. Запускается async read-repair.
 
-Сразу после записи проверяем расхождение:
+Подождать 5 секунд:
 ```
-getAll conflict-key
+getAll key1
 ```
-**Ожидаемо:** n01 видит `valueA`, n02 видит `valueB`, остальные ноды — `NOT_FOUND` (репликация ещё не завершилась из-за задержки 5-10 секунд).
+**Ожидаемо:** все home-реплики показывают `value1` (after read-repair + replication).
 
-### 1b: Схождение по LWW
-
-Ждём 15-20 секунд (пока репликация завершится), затем:
-```
-getAll conflict-key
-```
-**Ожидаемо:** все ноды видят одно и то же значение — `valueB`. Оба leader-а записали с `lamport=1`, поэтому tie-break по `nodeId`: `n02 > n01` → побеждает `(1, n02)` → `valueB`.
-
-Сбрасываем задержку:
 ```
 setReplicationDelayMs 0 0
 ```
 
 ---
 
-## Сценарий 2: replication lag и stale read
+## Сценарий 2 (HW4): sloppy quorum + hinted handoff
+
+Остановить n05 (Ctrl+C или kill).
 
 ```
-setTopology mesh
-setReplicationDelayMs 5000 10000
-```
+setQuorum 4 2
+setWriteQuorumMode sloppy
 
-Пишем на leader:
-```
-put lag-key fresh-value --target n01
-```
+put hint-key hint-value --target n01
 
-Сразу читаем с follower:
+dumpHints --target n06
+dumpHints --target n07
 ```
-get lag-key --target n07
-```
-**Ожидаемо:** `NOT_FOUND` (данные ещё не доехали из-за задержки 5-10 секунд).
+**Ожидаемо:** hints на spare-нодах с `intendedHomeNodeId=n05`.
 
-Ждём 15 секунд, повторяем:
-```
-get lag-key --target n07
-```
-**Ожидаемо:** `value=fresh-value` (данные доехали).
-
-Проверяем схождение:
-```
-getAll lag-key
-```
-
-Сбрасываем задержку:
-```
-setReplicationDelayMs 0 0
-```
-
----
-
-## Сценарий 3: mesh vs ring
-
-### 3a: Mesh — быстрое схождение
-
-```
-setTopology mesh
-setReplicationDelayMs 200 400
-put mesh-key meshValue --target n01
-```
-
-Ждём 1 секунду:
-```
-getAll mesh-key
-```
-**Ожидаемо:** большинство/все ноды уже имеют значение (leader отправляет всем напрямую).
-
-### 3b: Ring — медленное схождение
-
-```
-setTopology ring
-put ring-key ringValue --target n01
-```
-
-Ждём 1 секунду:
-```
-getAll ring-key
-```
-**Ожидаемо:** только несколько ближайших нод в кольце получили значение, дальние ещё ждут.
-
-Ждём 5-10 секунд:
-```
-getAll ring-key
-```
-**Ожидаемо:** все ноды получили значение, но медленнее, чем mesh.
-
-Сбрасываем задержку:
-```
-setReplicationDelayMs 0 0
-```
-
----
-
-## Сценарий 4: star как bottleneck / single point of failure
-
-### 4a: Star нормально работает
-
-```
-setTopology star
-setStarCenter n03
-setReplicationDelayMs 0 0
-put star-key starValue --target n01
-```
-
-Ждём 1 секунду:
-```
-getAll star-key
-```
-**Ожидаемо:** все ноды видят значение (n01 -> n03 (center) -> all).
-
-### 4b: Остановка star center
-
-Остановить процесс `n03` (Ctrl+C в его терминале).
-
-```
-put star-key2 starValue2 --target n01
-```
-
-Ждём 2-3 секунды:
-```
-getAll star-key2
-```
-**Ожидаемо:** только n01 видит `starValue2`, остальные ноды не получили обновление, потому что center (n03) мёртв.
-
-Поднять обратно `n03` для следующих сценариев:
+Перезапустить n05:
 ```bash
-java -jar $JAR node n03 127.0.0.1 9103
+java -jar $JAR node n05 127.0.0.1 9105 &
 ```
-Перерегистрировать:
+
+Обновить конфигурацию и доставить hints:
 ```
-removeNode n03
-addNode n03 127.0.0.1 9103
-setStarCenter n03
+setQuorum 4 2
+runHintedHandoff --target n06
+runHintedHandoff --target n07
+dumpHints --target n06
+dumpHints --target n07
+dump --target n05
 ```
+**Ожидаемо:** hints доставлены на n05, spare-ноды пустые.
 
 ---
 
-## Сценарий 5: ring ломается при падении узла без removeNode
+## Сценарий 3 (HW4): cluster-wide anti-entropy
 
 ```
-setTopology ring
-setReplicationDelayMs 200 400
-```
+setQuorum 3 3
+setWriteQuorumMode strict
+setReplicationDelayMs 2000 3000
 
-Проверяем порядок в кольце (по сортировке nodeId):
-n01 -> n02 -> n03 -> n04 -> n05 -> n06 -> n07 -> n08 -> n09 -> n10 -> n01
+put ae-key1 val1 --target n01
+put ae-key2 val2 --target n02
+put ae-key3 val3 --target n03
 
-Остановить `n05` (Ctrl+C), но **НЕ** делать `removeNode`.
-
-```
-put ring-break-key breakValue --target n01
-```
-
-Ждём 10 секунд:
-```
-getAll ring-break-key
-```
-**Ожидаемо:** ноды n01..n04 видят значение (кольцо проходит n01->n02->n03->n04->n05, n05 мёртв — цепочка обрывается). Ноды n06..n10 не получили обновление.
-
-Чиним кольцо — удаляем мёртвую ноду:
-```
-removeNode n05
-```
-
-Пишем заново:
-```
-put ring-break-key breakValue2 --target n01
-```
-
-Ждём 10 секунд:
-```
-getAll ring-break-key
-```
-**Ожидаемо:** все живые ноды видят `breakValue2` (кольцо восстановилось).
-
-Сбрасываем задержку:
-```
 setReplicationDelayMs 0 0
 ```
 
-Восстанавливаем n05:
-```bash
-java -jar $JAR node n05 127.0.0.1 9105
+Проверить Merkle root:
 ```
+showMerkleRoot n01
+showMerkleRoot n02
+showMerkleRoot n03
+showMerkleRoot n04
+showMerkleRoot n05
 ```
-addNode n05 127.0.0.1 9105
+**Ожидаемо:** root hash может различаться из-за задержки.
+
 ```
+runAntiEntropyCluster
+
+showMerkleRoot n01
+showMerkleRoot n02
+showMerkleRoot n03
+showMerkleRoot n04
+showMerkleRoot n05
+```
+**Ожидаемо:** все root hash совпадают.
 
 ---
 
-## Сценарий 6: follower отклоняет запись в multi-mode
+## Сценарий 4 (HW4): восстановление wiped home-реплики
 
 ```
-put reject-key rejectValue --target n07
+setQuorum 3 3
+setWriteQuorumMode strict
+
+put wipe-key1 wipe-val1 --target n01
+put wipe-key2 wipe-val2 --target n02
+put wipe-key3 wipe-val3 --target n03
+
+showMerkleRoot n03
+dump --target n03
+
+wipeNodeData n03
+
+showMerkleRoot n03
+dump --target n03
 ```
-**Ожидаемо:** `ERROR NOT_LEADER_FOR_WRITE leaderNodeId=n01`
+**Ожидаемо:** после wipe n03 пустая, другой Merkle root.
+
+```
+runAntiEntropyCluster
+
+showMerkleRoot n03
+dump --target n03
+```
+**Ожидаемо:** n03 восстановлена через Merkle-based anti-entropy.
 
 ---
 
-## Бенчмарки
+## Сценарий 5 (HW4): smoke-check старых режимов
 
-### Часть A: сравнение топологий
-
-```
-setMode multi
-setReplicationDelayMs 0 0
-
-setTopology mesh
-benchmark 200000 16 0.8 10000
-benchmark 200000 16 0.2 10000
-
-setTopology ring
-benchmark 200000 16 0.8 10000
-benchmark 200000 16 0.2 10000
-
-setTopology star
-setStarCenter n03
-benchmark 200000 16 0.8 10000
-benchmark 200000 16 0.2 10000
-```
-
-### Часть B: влияние конфликтности
-
-```
-setTopology mesh
-benchmark 200000 32 1.0 5
-benchmark 200000 32 1.0 10000
-```
-
-### Часть C: single vs multi
-
+### Single mode:
 ```
 setMode single
 setLeader n01
 setReplication async
-setRF 1
-benchmark 200000 16 0.8 10000
 
-setReplication sync
-setRF 3
-benchmark 200000 16 0.8 10000
+put single-key single-val --target n01
+get single-key --target n01
+```
+**Ожидаемо:** PUT и GET работают в single mode.
 
+### Multi mode:
+```
 setMode multi
 setTopology mesh
-benchmark 200000 16 0.8 10000
 
-setTopology star
-setStarCenter n03
-benchmark 200000 16 0.8 10000
+put multi-key multi-val --target n01
+getAll multi-key
+```
+**Ожидаемо:** PUT и GET работают в multi mode.
+
+### Возврат в leaderless:
+```
+setMode leaderless
+```
+
+---
+
+## Бенчмарки HW4
+
+### Часть A: сравнение quorum-конфигураций (strict)
+```
+setMode leaderless
+setHomeReplicas n01 n02 n03 n04 n05
+setSpareNodes n06 n07
+setWriteQuorumMode strict
+setReplicationDelayMs 0 0
+
+setQuorum 3 3
+benchmark 10000 8 0.8 1000
+benchmark 10000 8 0.2 1000
+
+setQuorum 4 2
+benchmark 10000 8 0.8 1000
+benchmark 10000 8 0.2 1000
+
+setQuorum 5 1
+benchmark 10000 8 0.8 1000
+benchmark 10000 8 0.2 1000
+```
+
+### Часть B: strict vs sloppy при отказе home-реплики
+Остановить n05, затем:
+```
+setQuorum 3 3
+setWriteQuorumMode strict
+benchmark 10000 8 0.8 1000
+
+setWriteQuorumMode sloppy
+benchmark 10000 8 0.8 1000
+```
+
+### Часть C: recovery benchmark
+```
+setQuorum 3 3
+setWriteQuorumMode strict
+
+put bench-key-0 v0 --target n01
+put bench-key-1 v1 --target n02
+put bench-key-2 v2 --target n03
+
+wipeNodeData n03
+runAntiEntropyCluster
 ```

@@ -16,11 +16,20 @@ import ru.arklual.cli.command.RemoveNodeCommand
 import ru.arklual.cli.command.SetLeaderCommand
 import ru.arklual.cli.command.SetModeCommand
 import ru.arklual.cli.command.SetRFCommand
+import ru.arklual.cli.command.SetHomeReplicasCommand
+import ru.arklual.cli.command.SetQuorumCommand
 import ru.arklual.cli.command.SetReplicationCommand
 import ru.arklual.cli.command.SetReplicationDelayMsCommand
 import ru.arklual.cli.command.SetSemiSyncAcksCommand
+import ru.arklual.cli.command.SetSpareNodesCommand
 import ru.arklual.cli.command.SetStarCenterCommand
 import ru.arklual.cli.command.SetTopologyCommand
+import ru.arklual.cli.command.SetWriteQuorumModeCommand
+import ru.arklual.cli.command.DumpHintsCommand
+import ru.arklual.cli.command.RunHintedHandoffCommand
+import ru.arklual.cli.command.ShowMerkleRootCommand
+import ru.arklual.cli.command.WipeNodeDataCommand
+import ru.arklual.cli.command.RunAntiEntropyClusterCommand
 
 object CommandProvider {
 
@@ -36,11 +45,20 @@ object CommandProvider {
         SetRFCommand,
         SetSemiSyncAcksCommand,
         SetReplicationDelayMsCommand,
+        SetHomeReplicasCommand,
+        SetSpareNodesCommand,
+        SetQuorumCommand,
+        SetWriteQuorumModeCommand,
         PutCommand,
         GetCommand,
         GetAllCommand,
         DumpCommand,
         ClusterDumpCommand,
+        DumpHintsCommand,
+        RunHintedHandoffCommand,
+        ShowMerkleRootCommand,
+        WipeNodeDataCommand,
+        RunAntiEntropyClusterCommand,
         BenchmarkCommand,
     ).associateBy { it.name.lowercase() }
 
