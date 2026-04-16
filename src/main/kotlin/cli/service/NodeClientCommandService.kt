@@ -82,6 +82,19 @@ object NodeClientCommandService {
         return sendAndDecodeResponse(target, request)
     }
 
+    fun localGetAndReturn(target: NodeTarget, key: String, clientId: String): DecodedNodeResponse {
+        val requestId = UUID.randomUUID().toString()
+        val request = WireFormat.encode(
+            linkedMapOf(
+                "type" to "CLIENT_LOCAL_GET",
+                "requestId" to requestId,
+                "clientId" to clientId,
+                "key" to key,
+            ),
+        )
+        return sendAndDecodeResponse(target, request)
+    }
+
     fun dumpAndReturn(target: NodeTarget): DecodedNodeResponse {
         val requestId = UUID.randomUUID().toString()
         val request = WireFormat.encode(

@@ -49,7 +49,7 @@ internal data class RuntimeClusterState(
 class LocalKvRequestHandler(config: NodeServerConfig) : NodeRequestHandler {
     companion object {
         private const val SEEN_OPERATION_TTL_MS = 5 * 60 * 1000L
-        private const val HOT_PATH_TIMEOUT_MS = 1500
+        private const val HOT_PATH_TIMEOUT_MS = 10000
     }
 
     private val selfNode = ClusterNode(
@@ -130,6 +130,7 @@ class LocalKvRequestHandler(config: NodeServerConfig) : NodeRequestHandler {
         return when (type) {
             "CLIENT_PUT" -> handleClientPut(msg)
             "CLIENT_GET" -> handleClientGet(msg)
+            "CLIENT_LOCAL_GET" -> handleClientLocalGet(msg)
             "CLIENT_DUMP" -> handleClientDump(msg)
             "CLUSTER_UPDATE" -> handleClusterUpdate(msg)
             "REPL_PUT" -> handleReplicaPut(msg)
@@ -313,6 +314,21 @@ class LocalKvRequestHandler(config: NodeServerConfig) : NodeRequestHandler {
         val currentState = clusterState
         if (currentState.mode == ClusterMode.LEADERLESS) {
             return leaderlessReadCoordinator.coordinateRead(key, requestId, currentState)
+        }
+
+        val versioned = storage[key] ?: return okResponse(requestId, "NOT_FOUND")
+        return okResponse(
+            requestId,
+            "value=${versioned.value} lamport=${versioned.lamport} versionNodeId=${versioned.nodeId}",
+        )
+    }
+
+    private fun handleClientLocalGet(msg: Map<String, Any?>): String {
+        val requestId = WireFormat.getString(msg, "requestId") ?: "-"
+        val key = WireFormat.getString(msg, "key")
+
+        if (key.isNullOrBlank()) {
+            return errorResponse(requestId, "BAD_REQUEST", "key must not be blank")
         }
 
         val versioned = storage[key] ?: return okResponse(requestId, "NOT_FOUND")

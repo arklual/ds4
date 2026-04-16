@@ -19,8 +19,8 @@ internal class LeaderlessWriteCoordinator(
     private val metrics: LeaderlessMetrics,
 ) {
     companion object {
-        private const val QUORUM_TIMEOUT_MS = 1500
-    }
+        private const val QUORUM_TIMEOUT_MS = 10000
+        }
 
     fun coordinateWrite(
         key: String,
