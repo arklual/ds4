@@ -3,6 +3,7 @@ package ru.arklual.cluster
 enum class ClusterMode(val wireValue: String) {
     SINGLE("single"),
     MULTI("multi"),
+    LEADERLESS("leaderless"),
     ;
 
     companion object {

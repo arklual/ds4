@@ -15,7 +15,7 @@ class GetAllCommand(private val key: String) : Command {
         println("getAll key=$key")
         allTargets.forEach { (nodeId, target) ->
             try {
-                val response = NodeClientCommandService.getAndReturn(target, key, "cli")
+                val response = NodeClientCommandService.localGetAndReturn(target, key, "cli")
                 if (response.status == "OK") {
                     println("  $nodeId: ${response.message}")
                 } else {
